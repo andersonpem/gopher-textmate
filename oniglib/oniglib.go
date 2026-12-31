@@ -95,14 +95,19 @@ func NewRegex(source string) *Regex {
 	}
 }
 
-// normalizeOniguruma rewrites the Oniguruma-specific quantifier constructs that
-// regexp2 (.NET semantics) rejects or interprets differently into equivalents.
-// It works as a single forward pass that parses each quantifiable atom (escape,
-// character class, group/comment, or single character) followed by its optional
-// quantifier, so nested classes, (?#...) comments and interval bodies never
-// confuse the rewriter. The transformations applied (matching the default
+// normalizeOniguruma rewrites Oniguruma syntax that regexp2 (.NET semantics)
+// rejects or interprets differently into equivalents. It works as a single
+// forward pass that parses each quantifiable atom (escape, character class,
+// group/comment, or single character) followed by its optional quantifier, so
+// nested classes, (?#...) comments and interval bodies never confuse the
+// rewriter. The transformations applied (matching the default
 // ONIG_SYNTAX_ONIGURUMA syntax) are:
 //
+//   - nested character classes as unions, e.g. [a[b]c] -> (?:[a]|[b]|[c]),
+//     and a negated outer class containing nested classes as a negative
+//     lookahead; classes without a nested class are copied verbatim;
+//   - in extended mode (?x), # comments are dropped and quantifiers attach
+//     across whitespace and comments;
 //   - possessive single-char quantifiers a?+, a*+, a++  ->  atomic groups
 //     (?>a?), (?>a*), (?>a+). This preserves the no-backtracking semantics,
 //     which is essential to avoid catastrophic backtracking on real grammars.
@@ -117,14 +122,80 @@ func NewRegex(source string) *Regex {
 func normalizeOniguruma(source string) string {
 	rs := []rune(source)
 	out := make([]rune, 0, len(rs)+8)
+	type openGroup struct {
+		out      int
+		extended bool
+	}
+	// groups remembers each open group's output offset, so a quantifier after
+	// its ')' wraps the entire group, and the extended mode before it.
+	var groups []openGroup
+	extended := false
+	classes := classScanner{rs: rs}
 	i := 0
 	for i < len(rs) {
+		if extended {
+			out, i = copyExtended(out, rs, i)
+			if i >= len(rs) {
+				break
+			}
+		}
 		atomStart := len(out)
-		ae := scanAtom(rs, i)
-		out = append(out, rs[i:ae]...)
-		i = ae
+		switch rs[i] {
+		case '(':
+			if i+2 < len(rs) && rs[i+1] == '?' && rs[i+2] == '#' {
+				ae := scanComment(rs, i)
+				out = append(out, rs[i:ae]...)
+				i = ae
+				break
+			}
+			if i+1 < len(rs) && rs[i+1] == '?' {
+				if end, ext, ok := scanOptionPrefix(rs, i+2, extended); ok {
+					delim := rs[end]
+					if delim == ':' {
+						groups = append(groups, openGroup{out: atomStart, extended: extended})
+					}
+					out = append(out, rs[i:end+1]...)
+					extended = ext
+					i = end + 1
+					if delim == ':' {
+						continue
+					}
+					break
+				}
+			}
+			groups = append(groups, openGroup{out: len(out), extended: extended})
+			out = append(out, '(')
+			i++
+			if i < len(rs) && rs[i] == '?' {
+				out = append(out, '?')
+				i++
+			}
+			continue
+		case ')':
+			if n := len(groups); n > 0 {
+				atomStart = groups[n-1].out
+				extended = groups[n-1].extended
+				groups = groups[:n-1]
+			}
+			out = append(out, ')')
+			i++
+		case '[':
+			end, text := classes.scanClass(i)
+			out = append(out, text...)
+			i = end
+		default:
+			ae := scanAtom(rs, i)
+			out = append(out, rs[i:ae]...)
+			i = ae
+		}
 		if i >= len(rs) {
 			continue
+		}
+		if extended {
+			out, i = copyExtended(out, rs, i)
+			if i >= len(rs) {
+				continue
+			}
 		}
 
 		switch rs[i] {
@@ -181,9 +252,59 @@ func wrapGroup(out []rune, atomStart int, open string) []rune {
 	return res
 }
 
+// scanOptionPrefix scans the inline-option list after "(?" at i, returning
+// the index of its terminating ')' or ':', the resulting extended flag, and
+// ok=false when the text is not an option list (e.g. "(?<name>").
+func scanOptionPrefix(rs []rune, i int, extended bool) (end int, newExtended bool, ok bool) {
+	j := i
+	minus := false
+	for j < len(rs) {
+		c := rs[j]
+		if c == ')' || c == ':' {
+			if j == i {
+				return 0, extended, false
+			}
+			return j, extended, true
+		}
+		if c == '-' {
+			minus = true
+			j++
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			if c == 'x' {
+				extended = !minus
+			}
+			j++
+			continue
+		}
+		return 0, extended, false
+	}
+	return 0, extended, false
+}
+
+// copyExtended copies extended-mode whitespace to out, drops # comments up to
+// (but not including) the newline, and returns the new index.
+func copyExtended(out []rune, rs []rune, i int) ([]rune, int) {
+	for i < len(rs) {
+		switch rs[i] {
+		case '#':
+			for i < len(rs) && rs[i] != '\n' {
+				i++
+			}
+		case ' ', '\t', '\n', '\r', '\f', '\v':
+			out = append(out, rs[i])
+			i++
+		default:
+			return out, i
+		}
+	}
+	return out, i
+}
+
 // scanAtom returns the index just past the quantifiable atom that begins at i.
-// An atom is an escape (with any \x{...}/\p{...}/\o{...} brace body), a
-// character class, a group (or (?#...) comment), or a single character.
+// An atom is an escape (with any \x{...}/\p{...}/\o{...} brace body) or a
+// single character.
 func scanAtom(rs []rune, i int) int {
 	switch rs[i] {
 	case '\\':
@@ -203,21 +324,170 @@ func scanAtom(rs []rune, i int) int {
 			}
 		}
 		return end
-	case '[':
-		return scanClass(rs, i)
-	case '(':
-		return scanGroup(rs, i)
 	default:
 		return i + 1
 	}
 }
 
-// scanClass returns the index just past the character class beginning at i
-// (rs[i] == '['). A ']' immediately after '[' or '[^' is a literal member, not
-// the terminator, mirroring Oniguruma ([]] == [\]]). Class scanning follows
-// .NET semantics: '[' inside a class is literal and the first subsequent
-// unescaped ']' closes it.
-func scanClass(rs []rune, i int) int {
+// classScanner translates character classes for one pattern. unclosed records
+// that a class did not close with nesting counted, so every later class is
+// read flat, keeping the scan linear.
+type classScanner struct {
+	rs       []rune
+	unclosed bool
+}
+
+// scanClass translates the character class beginning at i (rs[i] == '['),
+// treating nested '[' classes as unions and POSIX [:...:] brackets as plain
+// members. It returns the index just past the class and text to emit. A class
+// without a nested class, one with an unescaped && intersection, or one that
+// does not close with nesting counted is returned unchanged.
+func (s *classScanner) scanClass(i int) (int, []rune) {
+	rs := s.rs
+	if s.unclosed {
+		end := flatClassEnd(rs, i)
+		return end, rs[i:end]
+	}
+	type frame struct {
+		runStart int
+		negated  bool
+		opened   bool
+		hasPart  bool
+	}
+	startFrame := func(at int) (frame, int) {
+		j := at + 1
+		negated := false
+		if j < len(rs) && rs[j] == '^' {
+			negated = true
+			j++
+		}
+		runStart := j
+		if j < len(rs) && rs[j] == ']' {
+			j++ // leading ']' is a literal member
+		}
+		return frame{runStart: runStart, negated: negated}, j
+	}
+	first, j := startFrame(i)
+	stack := []frame{first}
+	var buf []rune
+	nested := false
+	verbatim := false
+	appendRun := func(f *frame, upTo int) {
+		if upTo <= f.runStart {
+			return
+		}
+		if f.hasPart {
+			buf = append(buf, '|')
+		}
+		f.hasPart = true
+		buf = append(buf, '[')
+		if c := rs[f.runStart]; c == '^' || c == ']' {
+			buf = append(buf, '\\')
+		}
+		buf = append(buf, rs[f.runStart:upTo]...)
+		buf = append(buf, ']')
+	}
+	for j < len(rs) {
+		switch rs[j] {
+		case '\\':
+			j += 2
+			continue
+		case '&':
+			if j+1 < len(rs) && rs[j+1] == '&' {
+				verbatim = true
+				j += 2
+				continue
+			}
+			j++
+			continue
+		case '[':
+			if end := posixEnd(rs, j); end != 0 {
+				j = end
+				continue
+			}
+			top := &stack[len(stack)-1]
+			if !top.opened {
+				if top.negated {
+					buf = append(buf, '(', '?', ':', '(', '?', '!')
+				} else {
+					buf = append(buf, '(', '?', ':')
+				}
+				top.opened = true
+			}
+			nested = true
+			appendRun(top, j)
+			if top.hasPart {
+				buf = append(buf, '|')
+			}
+			top.hasPart = true
+			nf, nj := startFrame(j)
+			stack = append(stack, nf)
+			j = nj
+			continue
+		case ']':
+			n := len(stack) - 1
+			top := stack[n]
+			stack = stack[:n]
+			if !top.opened {
+				end := j + 1
+				if n == 0 {
+					return end, rs[i:end]
+				}
+				buf = append(buf, '[')
+				if top.negated {
+					buf = append(buf, '^')
+				}
+				buf = append(buf, rs[top.runStart:j]...)
+				buf = append(buf, ']')
+			} else {
+				appendRun(&top, j)
+				if top.negated {
+					buf = append(buf, ')', '[', '\\', 's', '\\', 'S', ']', ')')
+				} else {
+					buf = append(buf, ')')
+				}
+			}
+			j++
+			if n == 0 {
+				if nested && !verbatim {
+					return j, buf
+				}
+				return j, rs[i:j]
+			}
+			stack[len(stack)-1].runStart = j
+			continue
+		default:
+			j++
+		}
+	}
+	s.unclosed = true
+	end := flatClassEnd(rs, i)
+	return end, rs[i:end]
+}
+
+// posixEnd returns the index just past the POSIX bracket beginning at i
+// ([: + optional ^ + ASCII letters + :]), or 0 when the text is not one.
+func posixEnd(rs []rune, i int) int {
+	if i+1 >= len(rs) || rs[i] != '[' || rs[i+1] != ':' {
+		return 0
+	}
+	j := i + 2
+	if j < len(rs) && rs[j] == '^' {
+		j++
+	}
+	start := j
+	for j < len(rs) && ((rs[j] >= 'a' && rs[j] <= 'z') || (rs[j] >= 'A' && rs[j] <= 'Z')) {
+		j++
+	}
+	if j == start || j+1 >= len(rs) || rs[j] != ':' || rs[j+1] != ']' {
+		return 0
+	}
+	return j + 2
+}
+
+// flatClassEnd is the flat .NET reading of a class: the first unescaped ']'
+// after the optional '[^' and literal leading ']'.
+func flatClassEnd(rs []rune, i int) int {
 	j := i + 1
 	if j < len(rs) && rs[j] == '^' {
 		j++
@@ -235,45 +505,24 @@ func scanClass(rs []rune, i int) int {
 		}
 		j++
 	}
-	return j // unterminated; caller emits the remainder verbatim
+	return min(j, len(rs)) // unterminated; caller emits the remainder verbatim
 }
 
-// scanGroup returns the index just past the group beginning at i (rs[i] ==
-// '('). A (?#...) comment ends at the first unescaped ')'. Nested groups and
-// character classes are skipped so their parentheses do not unbalance the scan.
-func scanGroup(rs []rune, i int) int {
-	if i+2 < len(rs) && rs[i+1] == '?' && rs[i+2] == '#' {
-		j := i + 3
-		for j < len(rs) {
-			if rs[j] == '\\' {
-				j += 2
-				continue
-			}
-			if rs[j] == ')' {
-				return j + 1
-			}
-			j++
-		}
-		return j
-	}
-	j := i + 1
+// scanComment returns the index just past the (?#...) comment beginning at i
+// (rs[i] == '('). The comment ends at the first unescaped ')'.
+func scanComment(rs []rune, i int) int {
+	j := i + 3
 	for j < len(rs) {
-		switch rs[j] {
-		case '\\':
+		if rs[j] == '\\' {
 			j += 2
 			continue
-		case '[':
-			j = scanClass(rs, j)
-			continue
-		case '(':
-			j = scanGroup(rs, j)
-			continue
-		case ')':
+		}
+		if rs[j] == ')' {
 			return j + 1
 		}
 		j++
 	}
-	return j // unterminated
+	return min(j, len(rs))
 }
 
 // interval describes a parsed {..} quantifier body.
@@ -384,11 +633,11 @@ func (r *Regex) compiled(allowA, allowG bool) (*regexp2.Regexp, error) {
 	}
 
 	src := r.source
-	if r.hasA && key&optAllowA == 0 {
-		src = neutralizeAnchor(src, 'A')
+	if r.hasA {
+		src = neutralizeAnchor(src, 'A', key&optAllowA != 0)
 	}
-	if r.hasG && key&optAllowG == 0 {
-		src = neutralizeAnchor(src, 'G')
+	if r.hasG {
+		src = neutralizeAnchor(src, 'G', key&optAllowG != 0)
 	}
 
 	re, err := regexp2.Compile(src, compileOptions)
@@ -592,21 +841,33 @@ func containsAnchor(source string, letter rune) bool {
 	return false
 }
 
-// neutralizeAnchor replaces every \<letter> assertion with a never-matching
-// construct, leaving escaped backslashes untouched. Inside a character class a
-// zero-width assertion is not valid, so a never-occurring codepoint is used
-// instead (see neverMatchInClass).
-func neutralizeAnchor(source string, letter rune) string {
+// neutralizeAnchor rewrites the \<letter> assertion according to whether it
+// is allowed at the current scan position. Outside a class an allowed anchor
+// stays as is; inside a class Oniguruma reads it as the plain letter, so an
+// allowed one becomes that letter. A disallowed anchor becomes a never-matching
+// construct, or a never-occurring codepoint inside a class where a zero-width
+// assertion is not valid (see neverMatchInClass).
+func neutralizeAnchor(source string, letter rune, allowed bool) string {
 	var b strings.Builder
 	rs := []rune(source)
-	inClass := false
+	classes := classScanner{rs: rs}
+	classEnd := 0
 	for i := 0; i < len(rs); i++ {
+		if rs[i] == '[' && i >= classEnd {
+			classEnd, _ = classes.scanClass(i)
+		}
 		if rs[i] == '\\' && i+1 < len(rs) {
 			n := rs[i+1]
 			if n == letter {
-				if inClass {
+				switch {
+				case i < classEnd && allowed:
+					b.WriteRune(letter)
+				case i < classEnd:
 					b.WriteString(neverMatchInClass)
-				} else {
+				case allowed:
+					b.WriteRune('\\')
+					b.WriteRune(letter)
+				default:
 					b.WriteString(neverMatch)
 				}
 				i++
@@ -616,14 +877,6 @@ func neutralizeAnchor(source string, letter rune) string {
 			b.WriteRune(n)
 			i++
 			continue
-		}
-		switch rs[i] {
-		case '[':
-			if !inClass {
-				inClass = true
-			}
-		case ']':
-			inClass = false
 		}
 		b.WriteRune(rs[i])
 	}

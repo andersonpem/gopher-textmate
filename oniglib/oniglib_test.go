@@ -1,6 +1,9 @@
 package oniglib
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestScannerEarliestMatch(t *testing.T) {
 	s := NewScanner([]string{`bar`, `foo`})
@@ -111,10 +114,87 @@ func TestNormalizeOniguruma(t *testing.T) {
 		// Quantifier characters inside a class are literal, not quantifiers.
 		{`[a+]+`, `[a+]+`},
 		{`[a*]++`, `(?>[a*]+)`},
+		// Possessive quantifiers inside groups are normalized too.
+		{`(a++)b`, `((?>a+))b`},
+		{`(?=(x|y)++z)x`, `(?=(?>(x|y)+)z)x`},
+		{`(a{3,2})b`, `((?>a{2,3}))b`},
+		{`(?:a{2}+)b`, `(?:(?:a{2})+)b`},
+		{`(?:a{,2})b`, `(?:a{0,2})b`},
+		// Nested groups keep their output offsets valid despite wrapping.
+		{`((a++)b++)++`, `(?>(((?>a+))(?>b+))+)`},
+		// Group prefixes are preserved.
+		{`(?<=a)`, `(?<=a)`},
+		{`(?<n>a++)`, `(?<n>(?>a+))`},
+		{`(?i)`, `(?i)`},
+		{`(?i:a++)`, `(?i:(?>a+))`},
+		{`\(a++\)`, `\((?>a+)\)`},
+		{`([()a]+)++`, `(?>([()a]+)+)`},
+		{`((?#x)a++)`, `((?#x)(?>a+))`},
+		// Unbalanced parentheses are passed through without panicking.
+		{`(`, `(`},
+		{`)`, `)`},
+		{`((a++)`, `(((?>a+))`},
+		{`a)b`, `a)b`},
+		{`(a(b)c)`, `(a(b)c)`},
+		{`)^(`, `)^(`},
+		{`(a))`, `(a))`},
+		{`[a\`, `[a\`},
+		{`(?#a\`, `(?#a\`},
+		// Nested classes become unions; flat classes stay unchanged.
+		{`[a[)]]`, `(?:[a]|[)])`},
+		{`[a[b]c]`, `(?:[a]|[b]|[c])`},
+		{`[a[^b]]`, `(?:[a]|[^b])`},
+		{`[^a[b]]`, `(?:(?![a]|[b])[\s\S])`},
+		{`[a[^b[^c]]]`, `(?:[a]|(?:(?![b]|[^c])[\s\S]))`},
+		{`[[b]^]`, `(?:[b]|[\^])`},
+		{`[]a[b]]`, `(?:[\]a]|[b])`},
+		{`[a[]b]]`, `(?:[a]|[]b])`},
+		{`[a[^]b]]`, `(?:[a]|[^]b])`},
+		{`[a-[b]]`, `(?:[a-]|[b])`},
+		{`[[a]-b]`, `(?:[a]|[-b])`},
+		{`[[a-z0-9_\x{7f}-\x{10ffff},. \t?!-][^\x{00}-\x{7f}]]*`, `(?:[a-z0-9_\x{7f}-\x{10ffff},. \t?!-]|[^\x{00}-\x{7f}])*`},
+		// Unclosed nested classes keep the flat reading; POSIX and && stay verbatim.
+		{`[[]`, `[[]`},
+		{`[^[]`, `[^[]`},
+		{`[a[b]`, `[a[b]`},
+		{`[[:alpha:]]`, `[[:alpha:]]`},
+		{`[^[:space:]_]`, `[^[:space:]_]`},
+		{`[[:]a]x[d:]`, `(?:[:]|[a])x[d:]`},
+		{`[[:alpha:]]++`, `(?>[[:alpha:]]+)`},
+		{`[a&&b]++`, `(?>[a&&b]+)`},
+		{`[a-z&&[^b]]++`, `(?>[a-z&&[^b]]+)`},
+		// Extended mode drops # comments and keeps the newline.
+		{"(?x)a#c\nb", "(?x)a\nb"},
+		{`(?x)\#a`, `(?x)\#a`},
+		{`(?x)[#]a`, `(?x)[#]a`},
+		{`a#b`, `a#b`},
+		{"(?x)a ++", "(?x)(?>a +)"},
+		{"(?x)(a) # c\n++", "(?x)(?>(a) \n+)"},
+		{"(?x) (a#comment ] \n)++", "(?x) (?>(a\n)+)"},
+		{"(?x)(a#c [ \n)++", "(?x)(?>(a\n)+)"},
+		{"(?xi)a#c\nb", "(?xi)a\nb"},
+		{"(?x)a(?-x)b#c", "(?x)a(?-x)b#c"},
+		{"(?x)(?i-x)a#c\nb", "(?x)(?i-x)a#c\nb"},
+		{"(?x:a#c\nb)c#d", "(?x:a\nb)c#d"},
+		{"(?x)(?-x:a#b)c#d", "(?x)(?-x:a#b)c"},
+		{"((?x)a#c\n)b#d", "((?x)a\n)b#d"},
 	}
 	for _, c := range cases {
 		if got := normalizeOniguruma(c.in); got != c.want {
 			t.Errorf("normalizeOniguruma(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	for _, in := range []string{
+		strings.Repeat("[", 200000),
+		strings.Repeat("[", 100000) + strings.Repeat("]", 100000),
+		strings.Repeat("[]", 100000),
+		strings.Repeat("[", 50000) + "a" + strings.Repeat("]", 50000),
+		"(?x)" + strings.Repeat(" ", 200000),
+		strings.Repeat("[[:a", 50000),
+		strings.Repeat("[a[b]]", 40000),
+	} {
+		if normalizeOniguruma(in) == "" {
+			t.Errorf("normalizeOniguruma(%d runes) returned empty string", len(in))
 		}
 	}
 }
@@ -172,14 +252,54 @@ func TestReversedIntervalMatches(t *testing.T) {
 }
 
 func TestNeutralizeAnchorClassAware(t *testing.T) {
-	if got := neutralizeAnchor(`\Afoo`, 'A'); got != `(?!)foo` {
-		t.Errorf("outside class: got %q, want %q", got, `(?!)foo`)
+	cases := []struct {
+		in      string
+		letter  rune
+		allowed bool
+		want    string
+	}{
+		{`\Afoo`, 'A', false, `(?!)foo`},
+		{`[\A]`, 'A', false, `[\x{FFFF}]`},
+		{`\G[\G]`, 'G', false, `(?!)[\x{FFFF}]`},
+		{`[]\Ab]`, 'A', false, `[]\x{FFFF}b]`},
+		{`[^]\A]`, 'A', false, `[^]\x{FFFF}]`},
+		{`[]\Gb]`, 'G', false, `[]\x{FFFF}b]`},
+		{`\Afoo`, 'A', true, `\Afoo`},
+		{`[\A]`, 'A', true, `[A]`},
+		{`[\G]`, 'G', true, `[G]`},
+		{`[]\Ab]`, 'A', true, `[]Ab]`},
+		{`[a[\Ab]]`, 'A', true, `[a[Ab]]`},
 	}
-	if got := neutralizeAnchor(`[\A]`, 'A'); got != `[\x{FFFF}]` {
-		t.Errorf("inside class: got %q, want %q", got, `[\x{FFFF}]`)
+	for _, c := range cases {
+		if got := neutralizeAnchor(c.in, c.letter, c.allowed); got != c.want {
+			t.Errorf("neutralizeAnchor(%q, %q, %v) = %q, want %q", c.in, c.letter, c.allowed, got, c.want)
+		}
 	}
-	if got := neutralizeAnchor(`\G[\G]`, 'G'); got != `(?!)[\x{FFFF}]` {
-		t.Errorf("mixed: got %q, want %q", got, `(?!)[\x{FFFF}]`)
+	r := NewRegex(`[]\Ab]`)
+	for _, text := range []string{"!", "("} {
+		if caps, _ := r.match([]rune(text), 0, false, false); caps != nil {
+			t.Errorf("neutralized \\A matched %q", text)
+		}
+	}
+	nested := NewRegex(`[a[\A]]`)
+	if caps, _ := nested.match([]rune("a"), 0, false, false); caps == nil || caps[0].Start != 0 || caps[0].End != 1 {
+		t.Errorf("neutralized [a[\\A]] should match \"a\", got %+v", caps)
+	}
+	if nested.Broken() {
+		t.Fatal("nested class with neutralized anchor failed to compile")
+	}
+	for _, p := range []string{`[\Ab]`, `[\Gb]`, `[]\Ab]`, `[a[\Ab]]`} {
+		cr := NewRegex(p)
+		cr.Warmup()
+		if cr.Broken() {
+			t.Errorf("pattern %q should compile after Warmup", p)
+			continue
+		}
+		for _, allow := range []bool{true, false} {
+			if caps, _ := cr.match([]rune("b"), 0, allow, allow); caps == nil {
+				t.Errorf("%q with allowed=%v should match \"b\"", p, allow)
+			}
+		}
 	}
 }
 
@@ -200,6 +320,94 @@ func TestMultiDigitBackRefs(t *testing.T) {
 	for _, c := range cases {
 		if got := SubstituteBackRefs(c.in, captured); got != c.want {
 			t.Errorf("SubstituteBackRefs(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestNestedClassesAndExtendedCommentsMatch(t *testing.T) {
+	cases := []struct {
+		pattern, text string
+		want          bool
+	}{
+		{`[a[)]]`, `a`, true},
+		{`[a[)]]`, `)`, true},
+		{`[a[)]]`, `]`, false},
+		{`[a[b]c]`, `a`, true},
+		{`[a[b]c]`, `b`, true},
+		{`[a[b]c]`, `c`, true},
+		{`[a[b]c]`, `d`, false},
+		{`[a[^b]]`, `a`, true},
+		{`[a[^b]]`, `b`, false},
+		{`[a[^b]]`, `c`, true},
+		{`[^a[b]]`, `a`, false},
+		{`[^a[b]]`, `b`, false},
+		{`[^a[b]]`, `c`, true},
+		{"[^a[b]]", "\n", true},
+		{`[a[^b[^c]]]`, `a`, true},
+		{`[a[^b[^c]]]`, `b`, false},
+		{`[a[^b[^c]]]`, `c`, true},
+		{`[a[^b[^c]]]`, `d`, false},
+		{`[[b]^]`, `b`, true},
+		{`[[b]^]`, `^`, true},
+		{`[[b]^]`, `]`, false},
+		{`[a-[b]]`, `a`, true},
+		{`[a-[b]]`, `-`, true},
+		{`[a-[b]]`, `b`, true},
+		{`[]a[b]]`, `]`, true},
+		{`[]a[b]]`, `a`, true},
+		{`[]a[b]]`, `b`, true},
+		{`[]a[b]]`, `c`, false},
+		{`[a[]b]]`, `]`, true},
+		{`[a[]b]]`, `b`, true},
+		{`[a[]b]]`, `a`, true},
+		{`[a[]b]]`, `c`, false},
+		{`[a[^]b]]`, `a`, true},
+		{`[a[^]b]]`, `c`, true},
+		{`[a[^]b]]`, `]`, false},
+		{`[a[^]b]]`, `b`, false},
+		{`[[a]-b]`, `-`, true},
+		{`[[a]-b]`, `b`, true},
+		{`[[a]-b]`, `a`, true},
+		{`[[a]-b]`, `c`, false},
+		{`[[]`, `[`, true},
+		{`[[]`, `]`, false},
+		{`[^[]`, `[`, false},
+		{`[^[]`, `a`, true},
+		{`[[:]a]x[d:]`, `:x:`, true},
+		{`[[:]a]x[d:]`, `axd`, true},
+		{`[[:]a]x[d:]`, `bx:`, false},
+		{`([a[)]])++`, `))`, true},
+		{`([a[)]])++`, `]`, false},
+		{`[a[b]]+`, `ab`, true},
+		{`([)])++`, `))))`, true},
+		{`(a(?#comment [ comment))++`, `aaa`, true},
+		{"(?x) (a#comment ] \n)++", `aaa`, true},
+		{"(?x)a#c\nb", `ab`, true},
+		{"(?x)a#c\nb", `ac`, false},
+		{`(?x)\#`, `#`, true},
+		{`(?x)\#`, `a`, false},
+		{`(?x)[#]`, `#`, true},
+		{`(?x)[#]`, `a`, false},
+		{`a#b`, `a#b`, true},
+		{"(?x)a ++", `aaa`, true},
+		{"(?x)(a) # c\n++", `aaa`, true},
+		{"(?x:a#c\nb)c#d", `abc#d`, true},
+		{"(?x)(?-x:a#b)c#d", `a#bc`, true},
+		{"(?x)(?-x:a#b)c#d", `a#bd`, false},
+		{"((?x)a#c\n)b#d", `ab#d`, true},
+		{"(?x)a(?-x)b#c", `ab#c`, true},
+		{"(?x)(?i-x)a#c\nb", "a#c\nb", true},
+	}
+	for _, c := range cases {
+		r := NewRegex(c.pattern)
+		r.Warmup()
+		if r.Broken() {
+			t.Errorf("pattern %q failed to compile", c.pattern)
+			continue
+		}
+		caps, _ := r.match([]rune(c.text), 0, true, true)
+		if (caps != nil) != c.want {
+			t.Errorf("%q against %q: match=%v, want %v", c.pattern, c.text, caps != nil, c.want)
 		}
 	}
 }
