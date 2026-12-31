@@ -117,12 +117,40 @@ func NewRegex(source string) *Regex {
 func normalizeOniguruma(source string) string {
 	rs := []rune(source)
 	out := make([]rune, 0, len(rs)+8)
+	// groupStarts holds the output offset of each open group's '(', so a
+	// quantifier after its ')' wraps the entire group.
+	var groupStarts []int
 	i := 0
 	for i < len(rs) {
 		atomStart := len(out)
-		ae := scanAtom(rs, i)
-		out = append(out, rs[i:ae]...)
-		i = ae
+		switch rs[i] {
+		case '(':
+			if i+2 < len(rs) && rs[i+1] == '?' && rs[i+2] == '#' {
+				ae := scanComment(rs, i)
+				out = append(out, rs[i:ae]...)
+				i = ae
+				break
+			}
+			groupStarts = append(groupStarts, len(out))
+			out = append(out, '(')
+			i++
+			if i < len(rs) && rs[i] == '?' {
+				out = append(out, '?')
+				i++
+			}
+			continue
+		case ')':
+			if n := len(groupStarts); n > 0 {
+				atomStart = groupStarts[n-1]
+				groupStarts = groupStarts[:n-1]
+			}
+			out = append(out, ')')
+			i++
+		default:
+			ae := scanAtom(rs, i)
+			out = append(out, rs[i:ae]...)
+			i = ae
+		}
 		if i >= len(rs) {
 			continue
 		}
@@ -183,7 +211,7 @@ func wrapGroup(out []rune, atomStart int, open string) []rune {
 
 // scanAtom returns the index just past the quantifiable atom that begins at i.
 // An atom is an escape (with any \x{...}/\p{...}/\o{...} brace body), a
-// character class, a group (or (?#...) comment), or a single character.
+// character class, or a single character.
 func scanAtom(rs []rune, i int) int {
 	switch rs[i] {
 	case '\\':
@@ -205,8 +233,6 @@ func scanAtom(rs []rune, i int) int {
 		return end
 	case '[':
 		return scanClass(rs, i)
-	case '(':
-		return scanGroup(rs, i)
 	default:
 		return i + 1
 	}
@@ -235,45 +261,24 @@ func scanClass(rs []rune, i int) int {
 		}
 		j++
 	}
-	return j // unterminated; caller emits the remainder verbatim
+	return min(j, len(rs)) // unterminated; caller emits the remainder verbatim
 }
 
-// scanGroup returns the index just past the group beginning at i (rs[i] ==
-// '('). A (?#...) comment ends at the first unescaped ')'. Nested groups and
-// character classes are skipped so their parentheses do not unbalance the scan.
-func scanGroup(rs []rune, i int) int {
-	if i+2 < len(rs) && rs[i+1] == '?' && rs[i+2] == '#' {
-		j := i + 3
-		for j < len(rs) {
-			if rs[j] == '\\' {
-				j += 2
-				continue
-			}
-			if rs[j] == ')' {
-				return j + 1
-			}
-			j++
-		}
-		return j
-	}
-	j := i + 1
+// scanComment returns the index just past the (?#...) comment beginning at i
+// (rs[i] == '('). The comment ends at the first unescaped ')'.
+func scanComment(rs []rune, i int) int {
+	j := i + 3
 	for j < len(rs) {
-		switch rs[j] {
-		case '\\':
+		if rs[j] == '\\' {
 			j += 2
 			continue
-		case '[':
-			j = scanClass(rs, j)
-			continue
-		case '(':
-			j = scanGroup(rs, j)
-			continue
-		case ')':
+		}
+		if rs[j] == ')' {
 			return j + 1
 		}
 		j++
 	}
-	return j // unterminated
+	return min(j, len(rs))
 }
 
 // interval describes a parsed {..} quantifier body.
@@ -599,12 +604,15 @@ func containsAnchor(source string, letter rune) bool {
 func neutralizeAnchor(source string, letter rune) string {
 	var b strings.Builder
 	rs := []rune(source)
-	inClass := false
+	classEnd := 0
 	for i := 0; i < len(rs); i++ {
+		if rs[i] == '[' && i >= classEnd {
+			classEnd = scanClass(rs, i)
+		}
 		if rs[i] == '\\' && i+1 < len(rs) {
 			n := rs[i+1]
 			if n == letter {
-				if inClass {
+				if i < classEnd {
 					b.WriteString(neverMatchInClass)
 				} else {
 					b.WriteString(neverMatch)
@@ -616,14 +624,6 @@ func neutralizeAnchor(source string, letter rune) string {
 			b.WriteRune(n)
 			i++
 			continue
-		}
-		switch rs[i] {
-		case '[':
-			if !inClass {
-				inClass = true
-			}
-		case ']':
-			inClass = false
 		}
 		b.WriteRune(rs[i])
 	}

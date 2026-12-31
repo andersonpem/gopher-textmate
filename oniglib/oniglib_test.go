@@ -111,6 +111,32 @@ func TestNormalizeOniguruma(t *testing.T) {
 		// Quantifier characters inside a class are literal, not quantifiers.
 		{`[a+]+`, `[a+]+`},
 		{`[a*]++`, `(?>[a*]+)`},
+		// Possessive quantifiers inside groups are normalized too.
+		{`(a++)b`, `((?>a+))b`},
+		{`(?=(x|y)++z)x`, `(?=(?>(x|y)+)z)x`},
+		{`(a{3,2})b`, `((?>a{2,3}))b`},
+		{`(?:a{2}+)b`, `(?:(?:a{2})+)b`},
+		{`(?:a{,2})b`, `(?:a{0,2})b`},
+		// Nested groups keep their output offsets valid despite wrapping.
+		{`((a++)b++)++`, `(?>(((?>a+))(?>b+))+)`},
+		// Group prefixes are preserved.
+		{`(?<=a)`, `(?<=a)`},
+		{`(?<n>a++)`, `(?<n>(?>a+))`},
+		{`(?i)`, `(?i)`},
+		{`(?i:a++)`, `(?i:(?>a+))`},
+		{`\(a++\)`, `\((?>a+)\)`},
+		{`([()a]+)++`, `(?>([()a]+)+)`},
+		{`((?#x)a++)`, `((?#x)(?>a+))`},
+		// Unbalanced parentheses are passed through without panicking.
+		{`(`, `(`},
+		{`)`, `)`},
+		{`((a++)`, `(((?>a+))`},
+		{`a)b`, `a)b`},
+		{`(a(b)c)`, `(a(b)c)`},
+		{`)^(`, `)^(`},
+		{`(a))`, `(a))`},
+		{`[a\`, `[a\`},
+		{`(?#a\`, `(?#a\`},
 	}
 	for _, c := range cases {
 		if got := normalizeOniguruma(c.in); got != c.want {
@@ -172,14 +198,28 @@ func TestReversedIntervalMatches(t *testing.T) {
 }
 
 func TestNeutralizeAnchorClassAware(t *testing.T) {
-	if got := neutralizeAnchor(`\Afoo`, 'A'); got != `(?!)foo` {
-		t.Errorf("outside class: got %q, want %q", got, `(?!)foo`)
+	cases := []struct {
+		in     string
+		letter rune
+		want   string
+	}{
+		{`\Afoo`, 'A', `(?!)foo`},
+		{`[\A]`, 'A', `[\x{FFFF}]`},
+		{`\G[\G]`, 'G', `(?!)[\x{FFFF}]`},
+		{`[]\Ab]`, 'A', `[]\x{FFFF}b]`},
+		{`[^]\A]`, 'A', `[^]\x{FFFF}]`},
+		{`[]\Gb]`, 'G', `[]\x{FFFF}b]`},
 	}
-	if got := neutralizeAnchor(`[\A]`, 'A'); got != `[\x{FFFF}]` {
-		t.Errorf("inside class: got %q, want %q", got, `[\x{FFFF}]`)
+	for _, c := range cases {
+		if got := neutralizeAnchor(c.in, c.letter); got != c.want {
+			t.Errorf("neutralizeAnchor(%q, %q) = %q, want %q", c.in, c.letter, got, c.want)
+		}
 	}
-	if got := neutralizeAnchor(`\G[\G]`, 'G'); got != `(?!)[\x{FFFF}]` {
-		t.Errorf("mixed: got %q, want %q", got, `(?!)[\x{FFFF}]`)
+	r := NewRegex(`[]\Ab]`)
+	for _, text := range []string{"!", "("} {
+		if caps, _ := r.match([]rune(text), 0, false, false); caps != nil {
+			t.Errorf("neutralized \\A matched %q", text)
+		}
 	}
 }
 
