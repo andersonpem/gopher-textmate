@@ -153,14 +153,19 @@ func TestNormalizeOniguruma(t *testing.T) {
 		{`[a-[b]]`, `(?:[a-]|[b])`},
 		{`[[a]-b]`, `(?:[a]|[-b])`},
 		{`[[a-z0-9_\x{7f}-\x{10ffff},. \t?!-][^\x{00}-\x{7f}]]*`, `(?:[a-z0-9_\x{7f}-\x{10ffff},. \t?!-]|[^\x{00}-\x{7f}])*`},
-		// Unclosed nested classes keep the flat reading; POSIX and && stay verbatim.
+		// POSIX brackets become union members; && stays verbatim.
+		{`[[:alpha:]_]`, `(?:[\p{L}\p{Nl}\p{Other_Alphabetic}]|[_])`},
+		{`[[:alpha:]]`, `(?:[\p{L}\p{Nl}\p{Other_Alphabetic}])`},
+		{`[^[:space:]_]`, `(?:(?![\p{Z}\t-\r\x85]|[_])[\s\S])`},
+		{`[[:^digit:]]`, `(?:[^\p{Nd}])`},
+		{`[[:alpha:][:digit:]_-]+`, `(?:[\p{L}\p{Nl}\p{Other_Alphabetic}]|[\p{Nd}]|[_-])+`},
+		{`[[:alpha:]]++`, `(?>(?:[\p{L}\p{Nl}\p{Other_Alphabetic}])+)`},
+		{`[:alpha:]`, `[:alpha:]`},
+		// Unclosed nested classes keep the flat reading; && stays verbatim.
 		{`[[]`, `[[]`},
 		{`[^[]`, `[^[]`},
 		{`[a[b]`, `[a[b]`},
-		{`[[:alpha:]]`, `[[:alpha:]]`},
-		{`[^[:space:]_]`, `[^[:space:]_]`},
 		{`[[:]a]x[d:]`, `(?:[:]|[a])x[d:]`},
-		{`[[:alpha:]]++`, `(?>[[:alpha:]]+)`},
 		{`[a&&b]++`, `(?>[a&&b]+)`},
 		{`[a-z&&[^b]]++`, `(?>[a-z&&[^b]]+)`},
 		// Extended mode drops # comments and keeps the newline.
@@ -191,6 +196,8 @@ func TestNormalizeOniguruma(t *testing.T) {
 		strings.Repeat("[", 50000) + "a" + strings.Repeat("]", 50000),
 		"(?x)" + strings.Repeat(" ", 200000),
 		strings.Repeat("[[:a", 50000),
+		strings.Repeat("[[:alpha:]]", 40000),
+		"[" + strings.Repeat("[:alpha:]", 40000) + "]",
 		strings.Repeat("[a[b]]", 40000),
 	} {
 		if normalizeOniguruma(in) == "" {
@@ -231,6 +238,21 @@ func TestPossessiveWithNestedConstructsCompiles(t *testing.T) {
 		r.Warmup()
 		if r.Broken() {
 			t.Errorf("pattern %q should compile after normalization", p)
+		}
+	}
+}
+
+func TestUnknownPosixBracketRejected(t *testing.T) {
+	for _, p := range []string{`[[:foo:]]`, `[[:Alpha:]]`} {
+		r := NewRegex(p)
+		r.Warmup()
+		if !r.Broken() {
+			t.Errorf("pattern %q should fail to compile like Oniguruma", p)
+		}
+		for _, text := range []string{"a", "f"} {
+			if caps, _ := r.match([]rune(text), 0, true, true); caps != nil {
+				t.Errorf("rejected pattern %q matched %q", p, text)
+			}
 		}
 	}
 }
@@ -299,6 +321,26 @@ func TestNeutralizeAnchorClassAware(t *testing.T) {
 			if caps, _ := cr.match([]rune("b"), 0, allow, allow); caps == nil {
 				t.Errorf("%q with allowed=%v should match \"b\"", p, allow)
 			}
+		}
+	}
+	src := normalizeOniguruma(`[[:alpha:]\A]`)
+	if got := neutralizeAnchor(src, 'A', true); got != `(?:[\p{L}\p{Nl}\p{Other_Alphabetic}]|[A])` {
+		t.Errorf("allowed anchor inside POSIX class = %q", got)
+	}
+	if got := neutralizeAnchor(src, 'A', false); got != `(?:[\p{L}\p{Nl}\p{Other_Alphabetic}]|[\x{FFFF}])` {
+		t.Errorf("disallowed anchor inside POSIX class = %q", got)
+	}
+	anchor := NewRegex(`[[:alpha:]\A]`)
+	anchor.Warmup()
+	if anchor.Broken() {
+		t.Fatal("POSIX class with anchor failed to compile after Warmup")
+	}
+	for _, allow := range []bool{true, false} {
+		if caps, _ := anchor.match([]rune("a"), 0, allow, allow); caps == nil {
+			t.Errorf("allowed=%v: POSIX class with anchor should match \"a\"", allow)
+		}
+		if caps, _ := anchor.match([]rune("!"), 0, allow, allow); caps != nil {
+			t.Errorf("allowed=%v: POSIX class with anchor should not match \"!\"", allow)
 		}
 	}
 }
@@ -397,6 +439,58 @@ func TestNestedClassesAndExtendedCommentsMatch(t *testing.T) {
 		{"((?x)a#c\n)b#d", `ab#d`, true},
 		{"(?x)a(?-x)b#c", `ab#c`, true},
 		{"(?x)(?i-x)a#c\nb", "a#c\nb", true},
+		// POSIX bracket classes.
+		{`[[:alnum:]]`, `a`, true},
+		{`[[:alnum:]]`, `_`, false},
+		{`[[:alpha:]]`, `a`, true},
+		{`[[:alpha:]]`, `1`, false},
+		{`[[:ascii:]]`, `a`, true},
+		{`[[:ascii:]]`, `é`, false},
+		{`[[:blank:]]`, "\t", true},
+		{`[[:blank:]]`, `a`, false},
+		{`[[:cntrl:]]`, "\n", true},
+		{`[[:cntrl:]]`, `a`, false},
+		{`[[:digit:]]`, `5`, true},
+		{`[[:digit:]]`, `a`, false},
+		{`[[:graph:]]`, `a`, true},
+		{`[[:graph:]]`, ` `, false},
+		{`[[:lower:]]`, `a`, true},
+		{`[[:lower:]]`, `A`, false},
+		{`[[:print:]]`, `a`, true},
+		{`[[:print:]]`, "\n", false},
+		{`[[:punct:]]`, `!`, true},
+		{`[[:punct:]]`, `a`, false},
+		{`[[:space:]]`, ` `, true},
+		{`[[:space:]]`, `a`, false},
+		{`[[:upper:]]`, `A`, true},
+		{`[[:upper:]]`, `a`, false},
+		{`[[:word:]]`, `_`, true},
+		{`[[:word:]]`, `-`, false},
+		{`[[:xdigit:]]`, `f`, true},
+		{`[[:xdigit:]]`, `g`, false},
+		{`[^[:space:]_]`, `a`, true},
+		{`[^[:space:]_]`, ` `, false},
+		{`[^[:space:]_]`, `_`, false},
+		{`[[:^digit:]]`, `a`, true},
+		{`[[:^digit:]]`, `5`, false},
+		{`[[:alpha:][:digit:]_-]+`, `a1_-`, true},
+		{`[[:alpha:][:digit:]_-]+`, `!`, false},
+		{`[[:alpha:]]++`, `abc`, true},
+		{`[[:alpha:]]++`, `1`, false},
+		{`[[:alpha:]]`, `é`, true},
+		{`[[:upper:]]`, `É`, true},
+		{`[[:alpha:]]`, "\u0301", false}, // combining accent
+		{`[[:word:]]`, "\u0301", true},
+		{`[[:alpha:]]`, "\u2167", true}, // roman numeral eight
+		{`[[:upper:]]`, "\u2167", true},
+		{`[[:lower:]]`, "\u2177", true},
+		{`[[:cntrl:]]`, "\u00ad", false}, // soft hyphen, a format character
+		{`[[:punct:]]`, `$`, false},
+		{`[[:foo]]`, `o`, true}, // no ":]", so an ordinary nested class
+		// POSIX traps: outside a class, inside &&, unknown names.
+		{`[:alpha:]`, `a`, true},
+		{`[:alpha:]`, `o`, false},
+		{`[[:alpha:]&&[a]]`, `b`, false},
 	}
 	for _, c := range cases {
 		r := NewRegex(c.pattern)

@@ -103,9 +103,10 @@ func NewRegex(source string) *Regex {
 // rewriter. The transformations applied (matching the default
 // ONIG_SYNTAX_ONIGURUMA syntax) are:
 //
-//   - nested character classes as unions, e.g. [a[b]c] -> (?:[a]|[b]|[c]),
-//     and a negated outer class containing nested classes as a negative
-//     lookahead; classes without a nested class are copied verbatim;
+//   - nested character classes and POSIX [:name:] brackets as unions, e.g.
+//     [a[b]c] -> (?:[a]|[b]|[c]) and [[:digit:]_] -> (?:[\p{Nd}]|[_]),
+//     and a negated outer class containing them as a negative lookahead;
+//     classes without either are copied verbatim;
 //   - in extended mode (?x), # comments are dropped and quantifiers attach
 //     across whitespace and comments;
 //   - possessive single-char quantifiers a?+, a*+, a++  ->  atomic groups
@@ -338,10 +339,10 @@ type classScanner struct {
 }
 
 // scanClass translates the character class beginning at i (rs[i] == '['),
-// treating nested '[' classes as unions and POSIX [:...:] brackets as plain
-// members. It returns the index just past the class and text to emit. A class
-// without a nested class, one with an unescaped && intersection, or one that
-// does not close with nesting counted is returned unchanged.
+// treating nested '[' classes and POSIX [:name:] brackets as union members.
+// It returns the index just past the class and text to emit. A class without
+// a nested class or POSIX bracket, one with an unescaped && intersection, or
+// one that does not close with nesting counted is returned unchanged.
 func (s *classScanner) scanClass(i int) (int, []rune) {
 	rs := s.rs
 	if s.unclosed {
@@ -401,9 +402,21 @@ func (s *classScanner) scanClass(i int) (int, []rune) {
 			j++
 			continue
 		case '[':
-			if end := posixEnd(rs, j); end != 0 {
-				j = end
-				continue
+			end, name, neg := posixEnd(rs, j)
+			table := ""
+			if end != 0 {
+				table = posixClasses[name]
+				if table == "" {
+					// Oniguruma rejects unknown POSIX bracket names.
+					table = `[\p{OnigUnknownPosixBracket}]`
+				}
+				if neg {
+					if table[1] == '^' {
+						table = "[" + table[2:]
+					} else {
+						table = "[^" + table[1:]
+					}
+				}
 			}
 			top := &stack[len(stack)-1]
 			if !top.opened {
@@ -420,9 +433,15 @@ func (s *classScanner) scanClass(i int) (int, []rune) {
 				buf = append(buf, '|')
 			}
 			top.hasPart = true
-			nf, nj := startFrame(j)
-			stack = append(stack, nf)
-			j = nj
+			if end != 0 {
+				buf = append(buf, []rune(table)...)
+				top.runStart = end
+				j = end
+			} else {
+				nf, nj := startFrame(j)
+				stack = append(stack, nf)
+				j = nj
+			}
 			continue
 		case ']':
 			n := len(stack) - 1
@@ -465,14 +484,37 @@ func (s *classScanner) scanClass(i int) (int, []rune) {
 	return end, rs[i:end]
 }
 
+// posixClasses maps POSIX bracket names to regexp2 class text matching the
+// tables of Oniguruma 6.9.8, which VSCode uses. Later versions add symbols to
+// punct. Unassigned code points count as graph and print, as regexp2 lacks Cn.
+var posixClasses = map[string]string{
+	"alnum":  `[\p{L}\p{Nl}\p{Nd}\p{Other_Alphabetic}]`,
+	"alpha":  `[\p{L}\p{Nl}\p{Other_Alphabetic}]`,
+	"ascii":  `[\x00-\x7f]`,
+	"blank":  `[\p{Zs}\t]`,
+	"cntrl":  `[\p{Cc}]`,
+	"digit":  `[\p{Nd}]`,
+	"graph":  `[^\p{Z}\p{Cc}\p{Cs}]`,
+	"lower":  `[\p{Ll}\p{Other_Lowercase}]`,
+	"print":  `[^\p{Zl}\p{Zp}\p{Cc}\p{Cs}]`,
+	"punct":  `[\p{P}]`,
+	"space":  `[\p{Z}\t-\r\x85]`,
+	"upper":  `[\p{Lu}\p{Other_Uppercase}]`,
+	"word":   `[\p{L}\p{M}\p{Nl}\p{Nd}\p{Pc}\p{Other_Alphabetic}]`,
+	"xdigit": `[0-9a-fA-F]`,
+}
+
 // posixEnd returns the index just past the POSIX bracket beginning at i
-// ([: + optional ^ + ASCII letters + :]), or 0 when the text is not one.
-func posixEnd(rs []rune, i int) int {
+// ([: + optional ^ + ASCII letters + :]), its name and negation, or 0 when
+// the text is not one.
+func posixEnd(rs []rune, i int) (int, string, bool) {
 	if i+1 >= len(rs) || rs[i] != '[' || rs[i+1] != ':' {
-		return 0
+		return 0, "", false
 	}
 	j := i + 2
+	neg := false
 	if j < len(rs) && rs[j] == '^' {
+		neg = true
 		j++
 	}
 	start := j
@@ -480,9 +522,9 @@ func posixEnd(rs []rune, i int) int {
 		j++
 	}
 	if j == start || j+1 >= len(rs) || rs[j] != ':' || rs[j+1] != ']' {
-		return 0
+		return 0, "", false
 	}
-	return j + 2
+	return j + 2, string(rs[start:j]), neg
 }
 
 // flatClassEnd is the flat .NET reading of a class: the first unescaped ']'
