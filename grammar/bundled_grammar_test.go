@@ -52,6 +52,34 @@ func TestBundledGrammarPatternsCompile(t *testing.T) {
 	}
 }
 
+func TestPHPRexpHeredocComment(t *testing.T) {
+	g := loadPHP(t)
+	lines := []string{
+		`<?php`,
+		`$re = <<<REGEXP`,
+		`# comment`,
+		`REGEXP;`,
+	}
+	var state *StateStack
+	for _, line := range lines {
+		toks, next := g.TokenizeLine(line, state)
+		state = next
+		if line != `# comment` {
+			continue
+		}
+		var found bool
+		for _, tk := range toks {
+			if hasScope(tk, "comment.line.number-sign.php") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected # comment in REGEXP heredoc to have scope comment.line.number-sign.php")
+		}
+	}
+}
+
 func TestPHPTypedPropertyAndRegexScopes(t *testing.T) {
 	g := loadPHP(t)
 	cases := []struct {
